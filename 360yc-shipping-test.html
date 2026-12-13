@@ -434,6 +434,12 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
 .loc-sub{font-family:var(--font-mono);font-size:13px;font-weight:600;color:var(--red);margin-left:8px;}
 .loc-del{background:transparent;border:1.5px solid var(--border);color:var(--text-muted);border-radius:var(--radius-sm);width:36px;height:36px;font-size:15px;flex-shrink:0;}
 .loc-del:hover{border-color:var(--red);color:var(--red);}
+.loc-row.primary{background:var(--amber-lt);margin:0 -14px;padding:11px 14px;border-left:3px solid var(--amber);}
+.loc-actions{display:flex;gap:6px;flex-shrink:0;}
+.loc-star{background:transparent;border:1.5px solid var(--border);color:var(--text-muted);border-radius:var(--radius-sm);height:36px;padding:0 10px;font-family:var(--font-cond);font-size:11px;font-weight:800;letter-spacing:0.05em;text-transform:uppercase;white-space:nowrap;}
+.loc-star:hover{border-color:var(--amber);color:var(--amber);}
+.loc-primary-tag{display:inline-block;margin-top:3px;font-family:var(--font-cond);font-size:10px;font-weight:900;letter-spacing:0.1em;text-transform:uppercase;color:var(--amber);}
+.loc-note{font-size:12px;color:var(--amber);font-weight:600;padding:8px 0 2px;}
 .part-row-desc{font-size:12px;color:var(--text-dim);line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 
 /* ── RETURNS ── */
@@ -608,6 +614,9 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
       <div class="detail-meta-row"><span class="detail-meta-lbl">Description</span><span class="detail-meta-val" id="part-desc">—</span></div>
       <div class="detail-meta-row"><span class="detail-meta-lbl">Class</span><span class="detail-meta-val" id="part-class">—</span></div>
       <div class="detail-meta-row" id="part-weight-row"><span class="detail-meta-lbl">Weight</span><span class="detail-meta-val" id="part-weight">—</span></div>
+      <div class="detail-meta-row" id="part-onhand-row" style="display:none;"><span class="detail-meta-lbl">Qty On Hand</span><span class="detail-meta-val mono" id="part-onhand">—</span></div>
+      <div class="detail-meta-row" id="part-avail-row" style="display:none;"><span class="detail-meta-lbl">Qty Available</span><span class="detail-meta-val mono" id="part-avail">—</span></div>
+      <div id="part-asof" style="display:none;font-size:11px;color:var(--text-muted);padding-top:8px;"></div>
     </div>
 
     <div class="card">
@@ -1300,6 +1309,7 @@ const CFG = {
   // PartMaster + Locations are read-only here, so TEST and PROD share them.
   // PartLocations is the only list the app writes to, so it gets a _TEST copy.
   listPartMaster:    'PartMaster',
+  listSyncStatus:    'PartMaster_SyncStatus',   // written by the GP sync script
   listLocations:     'PartMaster_Locations',
   listPartLocations: IS_TEST_ENV ? 'PartLocations_TEST' : 'PartLocations',
   // ── Returns ─────────────────────────────────────────────
@@ -4758,15 +4768,8 @@ async function searchParts(q){
     const flt = encodeURIComponent(`startswith(fields/ItemNumber,'${plOdata(q)}')`);
     const items = await plGetPages(token, `${plListUrl(CFG.listPartMaster)}?$expand=fields&$filter=${flt}&$top=25`, 1);
     if(seq !== partsState.searchSeq) return;
-    partsState.results = items.map(it => {
-      const f = it.fields || {};
-      return {
-        itemNumber:  String(f.ItemNumber || '').trim(),
-        description: String(f.Description || '').trim(),
-        cls:         String(f.Class || '').trim(),
-        weight:      (f.Weight === undefined || f.Weight === null || f.Weight === '') ? null : Number(f.Weight),
-      };
-    }).sort((a,b) => a.itemNumber.localeCompare(b.itemNumber, undefined, { numeric:true }));
+    partsState.results = items.map(plPartFromItem)
+      .sort((a,b) => a.itemNumber.localeCompare(b.itemNumber, undefined, { numeric:true }));
     renderPartsList(q);
   }catch(e){
     if(seq !== partsState.searchSeq) return;
@@ -4778,7 +4781,7 @@ function renderPartsList(q){
   const list = document.getElementById('parts-list');
   const rows = partsState.results;
   if(rows.length === 0){
-    list.innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div>No part found for “${plHtml(q)}”<div style="font-size:11px;font-weight:500;margin-top:8px;text-transform:none;letter-spacing:0;">Parts come from GP and refresh weekly.</div></div>`;
+    list.innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div>No part found for “${plHtml(q)}”<div style="font-size:11px;font-weight:500;margin-top:8px;text-transform:none;letter-spacing:0;">Parts come from GP and refresh automatically.</div></div>`;
     return;
   }
   list.innerHTML = '<div class="order-list">' + rows.map((p, i) => `
@@ -4793,6 +4796,51 @@ function renderPartsList(q){
 }
 
 // ── Part detail ─────────────────────────────────────
+function plPartFromItem(it){
+  const f = it.fields || {};
+  const num = v => (v === undefined || v === null || v === '') ? null : Number(v);
+  return {
+    itemNumber:  String(f.ItemNumber || '').trim(),
+    description: String(f.Description || '').trim(),
+    cls:         String(f.Class || '').trim(),
+    weight:      num(f.Weight),
+    qtyOnHand:   num(f.QtyOnHand),
+    qtyAvail:    num(f.QtyAvailable),
+  };
+}
+
+function plShowQty(p){
+  [['part-onhand', p.qtyOnHand], ['part-avail', p.qtyAvail]].forEach(([id, v]) => {
+    document.getElementById(id + '-row').style.display = v === null ? 'none' : '';
+    document.getElementById(id).textContent = v === null ? '—' : v.toLocaleString('en-US', { maximumFractionDigits:5 });
+  });
+}
+
+// Re-reads the part so quantities aren't as old as the search, then shows the last sync time.
+async function plRefreshQty(p){
+  const asOf = document.getElementById('part-asof');
+  asOf.style.display = 'none';
+  try{
+    const token = await plToken();
+    const flt = encodeURIComponent(`fields/ItemNumber eq '${plOdata(p.itemNumber)}'`);
+    const items = await plGetPages(token, `${plListUrl(CFG.listPartMaster)}?$expand=fields&$filter=${flt}&$top=1`, 1);
+    if(partsState.part !== p) return;
+    if(items.length){ Object.assign(p, plPartFromItem(items[0])); plShowQty(p); }
+    if(p.qtyOnHand === null && p.qtyAvail === null) return;
+
+    const status = await plGetPages(token, `${plListUrl(CFG.listSyncStatus)}?$expand=fields&$top=1`, 1);
+    if(partsState.part !== p) return;
+    const last = status[0]?.fields?.LastRun;
+    if(!last) return;
+    const stale = Date.now() - new Date(last).getTime() > 2*60*60*1000;
+    asOf.textContent = `${stale ? '⚠️ Quantities may be out of date. ' : ''}GP data as of ${new Date(last).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}`;
+    asOf.style.color = stale ? 'var(--amber)' : 'var(--text-muted)';
+    asOf.style.display = '';
+  }catch(e){
+    console.warn('[parts] quantity refresh failed:', e.message);
+  }
+}
+
 async function openPart(i){
   const p = partsState.results[i];
   if(!p) return;
@@ -4809,9 +4857,10 @@ async function openPart(i){
   } else {
     wRow.style.display = 'none';
   }
+  plShowQty(p);
   document.getElementById('part-locs').innerHTML = '<div class="empty-state" style="padding:18px;">Loading…</div>';
   showScreen('screen-part');
-  await Promise.all([ plFillLocationPicker(), loadPartAssignments() ]);
+  await Promise.all([ plRefreshQty(p), plFillLocationPicker(), loadPartAssignments() ]);
 }
 
 async function plFillLocationPicker(){
@@ -4852,7 +4901,19 @@ async function loadPartAssignments(){
       id:  it.id,
       loc: String(it.fields?.Location || '').trim(),
       sub: String(it.fields?.SubLocation || '').trim(),
-    })).sort((a,b) => (a.loc + ' ' + a.sub).localeCompare(b.loc + ' ' + b.sub, undefined, { numeric:true }));
+      primary: it.fields?.Is_Primary === true,
+    })).sort((a,b) => (b.primary - a.primary) ||
+      (a.loc + ' ' + a.sub).localeCompare(b.loc + ' ' + b.sub, undefined, { numeric:true }));
+    // A part with a single location always has it as primary — covers rows
+    // saved before Is_Primary existed and removing down to one location.
+    // With several and none primary, the list asks the user to pick.
+    const only = partsState.assignments.length === 1 ? partsState.assignments[0] : null;
+    if(only && !only.primary){
+      try{
+        await spPatchListItem(token, CFG.listPartLocations, only.id, { Is_Primary:true });
+        only.primary = true;
+      }catch(e){ console.warn('auto-primary failed:', e); }
+    }
     renderPartAssignments();
   }catch(e){
     box.innerHTML = `<div class="empty-state" style="padding:18px;">⚠️ ${plHtml(e.message)}</div>`;
@@ -4866,11 +4927,40 @@ function renderPartAssignments(){
     box.innerHTML = '<div class="empty-state" style="padding:18px;">No location assigned yet</div>';
     return;
   }
+  const hasPrimary = rows.some(a => a.primary);
   box.innerHTML = rows.map((a, i) => `
-    <div class="loc-row">
-      <div><span class="loc-name">${plHtml(a.loc)}</span>${a.sub ? `<span class="loc-sub">${plHtml(a.sub)}</span>` : ''}</div>
-      <button class="loc-del" title="Remove" onclick="removePartLocation(${i})">🗑</button>
-    </div>`).join('');
+    <div class="loc-row${a.primary ? ' primary' : ''}">
+      <div>
+        <span class="loc-name">${plHtml(a.loc)}</span>${a.sub ? `<span class="loc-sub">${plHtml(a.sub)}</span>` : ''}
+        ${a.primary ? '<div class="loc-primary-tag">★ Primary location</div>' : ''}
+      </div>
+      <div class="loc-actions">
+        ${a.primary || rows.length < 2 ? '' : `<button class="loc-star" onclick="setPrimaryLocation(${i})">☆ Make Primary</button>`}
+        <button class="loc-del" title="Remove" onclick="removePartLocation(${i})">🗑</button>
+      </div>
+    </div>`).join('') +
+    (!hasPrimary && rows.length > 1 ? '<div class="loc-note">No primary location yet — tap ☆ Make Primary on one.</div>' : '');
+}
+
+// One primary per part: set the new one first, then clear the old, so a
+// failure part-way never leaves the part with no primary.
+async function setPrimaryLocation(i, quiet){
+  const a = partsState.assignments[i];
+  if(!a || a.primary) return;
+  if(!quiet) showOverlay('Saving…');
+  try{
+    const token = await plToken();
+    await spPatchListItem(token, CFG.listPartLocations, a.id, { Is_Primary:true });
+    for(const o of partsState.assignments.filter(o => o.primary && o.id !== a.id)){
+      await spPatchListItem(token, CFG.listPartLocations, o.id, { Is_Primary:false });
+    }
+    await loadPartAssignments();
+    if(!quiet) toast(`${a.loc}${a.sub ? ' / ' + a.sub : ''} is now primary`, 'ok');
+  }catch(e){
+    toast(e.message, 'err');
+  }finally{
+    if(!quiet) hideOverlay();
+  }
 }
 
 async function addPartLocation(){
@@ -4886,7 +4976,8 @@ async function addPartLocation(){
     toast('Already assigned to that location', 'err'); return;
   }
   // Title is SharePoint's required column — mirror the part number into it.
-  const fields = { Title:p.itemNumber, PartNumber:p.itemNumber, Location:loc };
+  // The part's first location is its primary automatically.
+  const fields = { Title:p.itemNumber, PartNumber:p.itemNumber, Location:loc, Is_Primary:partsState.assignments.length === 0 };
   if(sub) fields.SubLocation = sub;
   showOverlay('Saving…');
   try{
